@@ -31,9 +31,26 @@ var Chip = puya.PY32F003x6
 // Calibration contains host-only calibration for every supported sensor mode.
 // It is inventory-only and is not baked into node firmware config.
 type Calibration struct {
+	Pressure *PressureCalibration
+	Flow     *FlowCalibration
 	// DS18B20 maps one-based sensor indexes to offsets in degrees Celsius,
 	// matching temperature.1, temperature.2, and so on.
 	DS18B20 map[int]float64
+}
+
+// PressureCalibration defines a linear sensor output from zero to full-scale
+// pressure. Pressure values are exposed in Pa.
+type PressureCalibration struct {
+	ZeroVoltage      float64
+	FullScaleVoltage float64
+	FullScalePa      float64
+}
+
+// FlowCalibration defines frequencyHz = HzPerLitrePerMinute*flow + OffsetHz,
+// where flow is in L/min. No pulses always means zero flow.
+type FlowCalibration struct {
+	HzPerLitrePerMinute float64
+	OffsetHz            float64
 }
 
 func (mode Mode) String() string {
@@ -115,17 +132,36 @@ func TypeForConfig(config Config, calibration Calibration) inventory.DeviceType 
 				Metadata: map[string]string{"mode": "flow", "unit": "count"},
 			},
 		}
+		if flow := calibration.Flow; flow != nil {
+			register := &deviceType.Registers[0]
+			register.Name = "flow"
+			register.Conversion = flowRateConversion(*flow)
+			register.Metadata["unit"] = "L/min"
+			register.Metadata["hzPerLitrePerMinute"] = strconv.FormatFloat(flow.HzPerLitrePerMinute, 'f', -1, 64)
+			register.Metadata["offsetHz"] = strconv.FormatFloat(flow.OffsetHz, 'f', -1, 64)
+		}
 	case ModePressure:
 		inputVoltagePerCode := adcReferenceVoltage / adcMax *
 			(pressureDividerTopKOhm + pressureDividerLowerKOhm) / pressureDividerLowerKOhm
-		deviceType.Registers = []inventory.Register{{
+		register := inventory.Register{
 			Tag:        RegSample,
 			Name:       "voltage",
 			Type:       inventory.TypeFloat,
 			ReadOnly:   true,
 			Conversion: readOnlyScale(inputVoltagePerCode),
 			Metadata:   map[string]string{"mode": "pressure", "unit": "V"},
-		}}
+		}
+		if pressure := calibration.Pressure; pressure != nil {
+			pressurePerVolt := pressure.FullScalePa / (pressure.FullScaleVoltage - pressure.ZeroVoltage)
+			register.Name = "pressure"
+			register.Conversion = conversion.Linear(inputVoltagePerCode*pressurePerVolt, -pressure.ZeroVoltage*pressurePerVolt)
+			register.Conversion.Encode = nil
+			register.Metadata["unit"] = "Pa"
+			register.Metadata["zeroVoltage"] = strconv.FormatFloat(pressure.ZeroVoltage, 'f', -1, 64)
+			register.Metadata["fullScaleVoltage"] = strconv.FormatFloat(pressure.FullScaleVoltage, 'f', -1, 64)
+			register.Metadata["fullScalePa"] = strconv.FormatFloat(pressure.FullScalePa, 'f', -1, 64)
+		}
+		deviceType.Registers = []inventory.Register{register}
 	case ModeDS18B20:
 		count := len(config.DS18B20Sensors)
 		if count == 0 {
@@ -199,6 +235,33 @@ func zeroDS18B20ID(id [8]byte) bool {
 }
 
 func validateCalibration(config Config, calibration Calibration) error {
+	if flow := calibration.Flow; flow != nil {
+		if config.Mode != ModeFlow {
+			return fmt.Errorf("flow calibration requires flow mode")
+		}
+		if math.IsNaN(flow.HzPerLitrePerMinute) || math.IsInf(flow.HzPerLitrePerMinute, 0) || flow.HzPerLitrePerMinute <= 0 {
+			return fmt.Errorf("flow calibration Hz per litre per minute must be finite and positive")
+		}
+		if math.IsNaN(flow.OffsetHz) || math.IsInf(flow.OffsetHz, 0) {
+			return fmt.Errorf("flow calibration offset Hz must be finite")
+		}
+	}
+	if pressure := calibration.Pressure; pressure != nil {
+		if config.Mode != ModePressure {
+			return fmt.Errorf("pressure calibration requires pressure mode")
+		}
+		for _, value := range []float64{pressure.ZeroVoltage, pressure.FullScaleVoltage, pressure.FullScalePa} {
+			if math.IsNaN(value) || math.IsInf(value, 0) {
+				return fmt.Errorf("pressure calibration values must be finite")
+			}
+		}
+		if pressure.ZeroVoltage < 0 || pressure.FullScaleVoltage <= pressure.ZeroVoltage {
+			return fmt.Errorf("pressure calibration requires 0 <= zero voltage < full-scale voltage")
+		}
+		if pressure.FullScalePa <= 0 {
+			return fmt.Errorf("pressure calibration full-scale Pa must be positive")
+		}
+	}
 	if len(calibration.DS18B20) == 0 {
 		return nil
 	}
@@ -223,6 +286,19 @@ func validateCalibration(config Config, calibration Calibration) error {
 func readOnlyScale(factor float64) inventory.Conversion {
 	result := conversion.Scale(factor)
 	result.Encode = nil
+	return result
+}
+
+func flowRateConversion(calibration FlowCalibration) inventory.Conversion {
+	result := conversion.Linear(0.001/calibration.HzPerLitrePerMinute, -calibration.OffsetHz/calibration.HzPerLitrePerMinute)
+	result.Encode = nil
+	decode := result.Decode
+	result.Decode = func(raw int32) (any, error) {
+		if raw == 0 {
+			return float64(0), nil
+		}
+		return decode(raw)
+	}
 	return result
 }
 

@@ -37,7 +37,11 @@ func TestFirmwareProfile(t *testing.T) {
 }
 
 func TestPressureConversion(t *testing.T) {
-	value, err := Type(ModePressure).Registers[0].Conversion.Decode(3831)
+	register := Type(ModePressure).Registers[0]
+	if register.Name != "voltage" || register.Metadata["unit"] != "V" {
+		t.Fatalf("uncalibrated pressure register = %+v, want voltage in V", register)
+	}
+	value, err := register.Conversion.Decode(3831)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -47,13 +51,174 @@ func TestPressureConversion(t *testing.T) {
 	}
 }
 
+func TestCalibratedPressureConversion(t *testing.T) {
+	deviceType := TypeForConfig(Config{Mode: ModePressure}, Calibration{
+		Pressure: &PressureCalibration{ZeroVoltage: 0.5, FullScaleVoltage: 4.5, FullScalePa: 500_000},
+	})
+	if err := deviceType.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if len(deviceType.Registers) != 1 {
+		t.Fatalf("register count = %d, want 1", len(deviceType.Registers))
+	}
+	register := deviceType.Registers[0]
+	if register.Tag != RegSample || register.Name != "pressure" || register.Metadata["unit"] != "Pa" {
+		t.Fatalf("pressure register = %+v, want tag %d pressure in Pa", register, RegSample)
+	}
+	if !register.ReadOnly || register.Conversion.Encode != nil {
+		t.Fatal("pressure register must be read-only")
+	}
+	if register.Metadata["zeroVoltage"] != "0.5" || register.Metadata["fullScaleVoltage"] != "4.5" || register.Metadata["fullScalePa"] != "500000" {
+		t.Fatalf("pressure calibration metadata = %+v", register.Metadata)
+	}
+	for _, test := range []struct {
+		raw  int32
+		want float64
+	}{
+		{raw: 383, want: 0},
+		{raw: 1916, want: 250_000},
+		{raw: 3448, want: 500_000},
+		{raw: 364, want: -3_125},
+		{raw: 3831, want: 562_500},
+	} {
+		value, err := register.Conversion.Decode(test.raw)
+		if err != nil {
+			t.Fatalf("Decode(%d): %v", test.raw, err)
+		}
+		if pressure := value.(float64); math.Abs(pressure-test.want) > 100 {
+			t.Errorf("Decode(%d) = %v Pa, want about %v Pa", test.raw, pressure, test.want)
+		}
+	}
+}
+
+func TestPressureCalibrationValidation(t *testing.T) {
+	valid := PressureCalibration{ZeroVoltage: 0.5, FullScaleVoltage: 4.5, FullScalePa: 500_000}
+	tests := []struct {
+		name        string
+		calibration PressureCalibration
+	}{
+		{name: "empty"},
+		{name: "negative zero voltage", calibration: PressureCalibration{ZeroVoltage: -0.5, FullScaleVoltage: 4.5, FullScalePa: 500_000}},
+		{name: "equal voltages", calibration: PressureCalibration{ZeroVoltage: 0.5, FullScaleVoltage: 0.5, FullScalePa: 500_000}},
+		{name: "reversed voltages", calibration: PressureCalibration{ZeroVoltage: 4.5, FullScaleVoltage: 0.5, FullScalePa: 500_000}},
+		{name: "zero pressure", calibration: PressureCalibration{ZeroVoltage: 0.5, FullScaleVoltage: 4.5}},
+		{name: "negative pressure", calibration: PressureCalibration{ZeroVoltage: 0.5, FullScaleVoltage: 4.5, FullScalePa: -500_000}},
+	}
+	for _, value := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+		for field := range 3 {
+			calibration := valid
+			switch field {
+			case 0:
+				calibration.ZeroVoltage = value
+			case 1:
+				calibration.FullScaleVoltage = value
+			case 2:
+				calibration.FullScalePa = value
+			}
+			tests = append(tests, struct {
+				name        string
+				calibration PressureCalibration
+			}{name: fmt.Sprintf("non-finite field %d value %v", field, value), calibration: calibration})
+		}
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if err := validateCalibration(Config{Mode: ModePressure}, Calibration{Pressure: &test.calibration}); err == nil {
+				t.Fatal("validateCalibration() succeeded, want error")
+			}
+		})
+	}
+	for _, mode := range []Mode{ModeNTC, ModeFlow, ModeDS18B20} {
+		if err := validateCalibration(Config{Mode: mode}, Calibration{Pressure: &valid}); err == nil {
+			t.Errorf("%s accepted pressure calibration", mode)
+		}
+	}
+	if err := validateCalibration(Config{Mode: ModePressure}, Calibration{Pressure: &valid, DS18B20: map[int]float64{1: 1}}); err == nil {
+		t.Error("pressure mode accepted DS18B20 calibration")
+	}
+}
+
 func TestFlowConversion(t *testing.T) {
-	value, err := Type(ModeFlow).Registers[0].Conversion.Decode(1000)
+	register := Type(ModeFlow).Registers[0]
+	if register.Name != "frequency" || register.Metadata["unit"] != "Hz" {
+		t.Fatalf("uncalibrated flow register = %+v, want frequency in Hz", register)
+	}
+	value, err := register.Conversion.Decode(1000)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if frequency := value.(float64); frequency != 1 {
 		t.Fatalf("flow conversion = %v Hz, want 1 Hz", frequency)
+	}
+}
+
+func TestCalibratedFlowConversion(t *testing.T) {
+	deviceType := TypeForConfig(Config{Mode: ModeFlow}, Calibration{
+		Flow: &FlowCalibration{HzPerLitrePerMinute: 6, OffsetHz: -8},
+	})
+	if err := deviceType.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if len(deviceType.Registers) != 2 {
+		t.Fatalf("register count = %d, want 2", len(deviceType.Registers))
+	}
+	register := deviceType.Registers[0]
+	if register.Tag != RegSample || register.Name != "flow" || register.Metadata["unit"] != "L/min" {
+		t.Fatalf("flow register = %+v, want tag %d flow in L/min", register, RegSample)
+	}
+	if !register.ReadOnly || register.Conversion.Encode != nil {
+		t.Fatal("flow register must be read-only")
+	}
+	if register.Metadata["hzPerLitrePerMinute"] != "6" || register.Metadata["offsetHz"] != "-8" {
+		t.Fatalf("flow calibration metadata = %+v", register.Metadata)
+	}
+	for _, test := range []struct {
+		raw  int32
+		want float64
+	}{
+		{raw: 0, want: 0},
+		{raw: 1_000, want: 1.5},
+		{raw: 4_000, want: 2},
+		{raw: 52_000, want: 10},
+		{raw: 292_000, want: 50},
+	} {
+		value, err := register.Conversion.Decode(test.raw)
+		if err != nil {
+			t.Fatalf("Decode(%d): %v", test.raw, err)
+		}
+		if flow := value.(float64); math.Abs(flow-test.want) > 1e-9 {
+			t.Errorf("Decode(%d) = %v L/min, want %v L/min", test.raw, flow, test.want)
+		}
+	}
+	pulses := deviceType.Registers[1]
+	if pulses.Tag != RegPulseCount || pulses.Name != "pulses" || pulses.Type != "int" || !pulses.ReadOnly ||
+		pulses.Metadata["unit"] != "count" || pulses.Conversion.Decode != nil || pulses.Conversion.Encode != nil {
+		t.Fatalf("pulse count register changed: %+v", pulses)
+	}
+}
+
+func TestFlowCalibrationValidation(t *testing.T) {
+	for _, slope := range []float64{0, -6, math.NaN(), math.Inf(1), math.Inf(-1)} {
+		calibration := Calibration{Flow: &FlowCalibration{HzPerLitrePerMinute: slope, OffsetHz: -8}}
+		if err := validateCalibration(Config{Mode: ModeFlow}, calibration); err == nil {
+			t.Errorf("flow calibration accepted invalid slope %v", slope)
+		}
+	}
+	for _, offset := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+		calibration := Calibration{Flow: &FlowCalibration{HzPerLitrePerMinute: 6, OffsetHz: offset}}
+		if err := validateCalibration(Config{Mode: ModeFlow}, calibration); err == nil {
+			t.Errorf("flow calibration accepted invalid offset %v", offset)
+		}
+	}
+	calibration := Calibration{Flow: &FlowCalibration{HzPerLitrePerMinute: 6, OffsetHz: -8}}
+	for _, mode := range []Mode{ModeNTC, ModePressure, ModeDS18B20} {
+		if err := validateCalibration(Config{Mode: mode}, calibration); err == nil {
+			t.Errorf("%s accepted flow calibration", mode)
+		}
+	}
+	calibration.DS18B20 = map[int]float64{1: 1}
+	if err := validateCalibration(Config{Mode: ModeFlow}, calibration); err == nil {
+		t.Error("flow mode accepted DS18B20 calibration")
 	}
 }
 

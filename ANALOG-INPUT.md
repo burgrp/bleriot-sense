@@ -189,6 +189,37 @@ Before choosing the production population, verify the exact sensor's:
 
 An optional 100 pF–1 nF capacitor footprint can be added for high-frequency EMI suppression. Its effect on pulse shape and maximum measurable frequency must be verified before population.
 
+### Identifying an unknown YF-B10 output
+
+The model name and "Hall sensor" description do not establish whether the
+output is push-pull, bare open collector, or open collector with an internal
+pull-up. An internally pulled-up NPN output may present nearly 5 V even though
+it is not push-pull. Published seller specifications do not reliably distinguish
+these circuits.
+
+Power the sensor from 5 V and inspect its signal relative to sensor ground
+with an oscilloscope while water flows, initially disconnected from the MCU.
+Compare its high level unloaded and with a 10 kΩ load to ground. A strong driven
+high should change little; a weak internal pull-up drops noticeably; a bare
+open-collector output cannot generate a high without a pull-up. This is a
+diagnostic, not a substitute for an output-circuit specification.
+
+Until the output is confirmed, retain the pressure board's `AR2`/`AR3` divider
+and leave `AR1` unpopulated. Remove `AC1` for flow use. This limits a 5 V driven
+signal to about 3.09 V at PA0, but a bare open-collector sensor will not count
+without a suitable pull-up. A weak internal pull-up may also be loaded too
+heavily by this divider. Do not remove `AR3` and assume a direct 3.3 V input
+until a sensor-driven high above 3.3 V has been ruled out.
+
+For a confirmed bare open-collector output, use the 3.3 V pull-up population
+above. Firmware uses a plain digital input and rising-edge interrupts in both
+cases; no software option can replace the required external level conditioning.
+
+The connected sensor is labeled ZJ-B10. Its external `AR1` pull-up has been
+checked with an oscilloscope and produces clean 3.3 V pulses, confirming the
+open-collector input population for this unit. Its flow calibration remains
+unverified.
+
 Firmware calculates flow by counting pulses in a fixed interval or measuring the time between edges. Use the calibration constant for the exact sensor, preferably verified by system calibration.
 
 A disconnected flow sensor cannot be distinguished from a connected sensor at

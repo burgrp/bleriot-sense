@@ -38,8 +38,8 @@ Supported values are:
 | Mode | Assembly population | Registry values |
 |---|---|---|
 | `spec.ModeNTC` | AR1 10 kΩ, AR2 4.02 kΩ, AR3 DNP, AC1 100 nF | `temperature` in °C |
-| `spec.ModeFlow` | Driven: AR1 DNP, AR2 4.02 kΩ, AR3 6.49 kΩ, AC1 DNP; open collector: AR1 10 kΩ, AR2 4.02 kΩ, AR3/AC1 DNP | `frequency` in Hz and cumulative `pulses` |
-| `spec.ModePressure` | AR1 DNP, AR2 4.02 kΩ, AR3 6.49 kΩ, AC1 100 nF | Sensor-output `voltage` in V |
+| `spec.ModeFlow` | Driven: AR1 DNP, AR2 4.02 kΩ, AR3 6.49 kΩ, AC1 DNP; open collector: AR1 10 kΩ, AR2 4.02 kΩ, AR3/AC1 DNP | `flow` in L/min with calibration, otherwise `frequency` in Hz; cumulative `pulses` in either case |
+| `spec.ModePressure` | AR1 DNP, AR2 4.02 kΩ, AR3 6.49 kΩ, AC1 100 nF | `pressure` in Pa with calibration; otherwise sensor-output `voltage` in V |
 | `spec.ModeDS18B20` | AR1 4.7 kΩ, AR2 100 Ω, AR3/AC1 DNP | `temperature` in °C |
 
 The mode is inventory-as-code and is baked into the image by `node build`. It
@@ -48,8 +48,86 @@ flash the node after changing it.
 
 NTC and pressure calculations run in the hub; the node transmits averaged raw
 12-bit ADC codes. Flow frequency is transmitted in millihertz and converted to
-hertz by the hub. A sensor-specific pressure transfer function or flow K-factor
-can be added to the host conversion once the exact sensor calibration is known.
+hertz by the hub, or to L/min when host-only flow calibration is supplied.
+
+### ZJ-B10 flow
+
+The connected sensor is labeled ZJ-B10. The local inventory selects flow mode
+and provisionally retains the earlier YF-B10 relationship
+`frequencyHz = 6 * flowLitresPerMinute - 8`; calibration against the actual
+sensor is deferred:
+
+```go
+var senseConfig = spec.Config{
+	Mode:                       spec.ModeFlow,
+	SampleIntervalMilliseconds: 1000,
+}
+
+var senseCalibration = spec.Calibration{
+	Flow: &spec.FlowCalibration{
+		HzPerLitrePerMinute: 6,
+		OffsetHz:           -8,
+	},
+}
+```
+
+The hub publishes `sense.flow` in L/min as `(frequencyHz + 8) / 6`.
+Zero pulses in a sample interval explicitly means zero flow, not 1.333 L/min.
+`sense.pulses` remains the cumulative raw pulse count since node boot; it is not
+litres. This offset formula does not imply a constant pulses-per-litre factor.
+Omitting flow calibration preserves `sense.frequency` in Hz. Calibration
+requires flow mode, a finite positive slope, and a finite frequency offset.
+
+This formula is a selected seller specification, not a universal YF-B10
+constant. [EcoRobotics](https://www.ecorobotics.com.na/products/brass-water-flow-sensor-g1-yf-b10)
+lists `6Q - 8` over 2–50 L/min, while
+[SmartHomeShop](https://smarthomeshop.io/en/products/water-flow-sensor-yf-b10-g1-dn25)
+lists approximately `7.5Q - 3`. Verify the actual sensor by measuring a known
+water volume; readings below the specified minimum flow are not calibrated.
+
+The existing firmware counts rising edges on PA0 using EXTI, without an internal
+pull-up. It works with either correctly populated external input circuit, but
+cannot detect the sensor's output topology. Remove `AC1` for either flow
+population. Follow [the electrical checks](../ANALOG-INPUT.md#identifying-an-unknown-yf-b10-output)
+before deciding whether to fit `AR1` or remove `AR3`.
+
+The connected ZJ-B10 has been checked with an oscilloscope: the external `AR1`
+pull-up produces clean 3.3 V pulses. Use the open-collector population for this
+sensor; no internal MCU pull-up is needed. This confirms the electrical
+interface, not the flow calibration.
+
+Switching from pressure to flow requires rebuilding and flashing the node, then
+restarting the hub. Changing only host flow calibration requires only a hub
+restart.
+
+### Pressure calibration
+
+Pressure calibration is host-only. For a sensor with 0.5–4.5 V output covering
+0–500,000 Pa (0–5 bar), configure:
+
+```go
+var senseCalibration = spec.Calibration{
+	Pressure: &spec.PressureCalibration{
+		ZeroVoltage:      0.5,
+		FullScaleVoltage: 4.5,
+		FullScalePa:      500_000,
+	},
+}
+```
+
+With this calibration, tag 1 is published as `sense.pressure` in Pa rather
+than `sense.voltage`. The hub first reconstructs the sensor voltage through
+the board divider, then applies
+`pressure = (voltage - ZeroVoltage) * FullScalePa / (FullScaleVoltage - ZeroVoltage)`.
+Values are not clamped, so small negative zero-pressure errors remain visible.
+Omitting pressure calibration preserves the voltage register. Calibration values
+must be finite, with `0 <= ZeroVoltage < FullScaleVoltage` and positive
+`FullScalePa`. Calibration requires pressure mode.
+
+Restart the hub after changing calibration; no node rebuild or reflash is needed
+if the node is already running pressure mode. The previous pressure calibration
+is retained as a comment in the local inventory, including its measured
+zero-pressure voltage of 0.473 V.
 
 DS18B20 mode supports up to 20 externally powered devices. Connect all sensors
 in parallel: J2 pin 1 to GND, pin 2 to DQ, and pin 3 to VDD. DQ is pulled up to

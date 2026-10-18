@@ -30,17 +30,23 @@ switch sensor modes electronically at runtime.
 | Mode | Node measurement | Registry value |
 |---|---|---|
 | NTC | Averaged 12-bit ADC code | Temperature in °C |
-| Flow | Rising-edge pulse count | Frequency in Hz and cumulative pulse count |
-| Pressure | Averaged 12-bit ADC code | Reconstructed sensor-output voltage in V |
+| Flow | Rising-edge pulse count | Flow in L/min with host calibration, otherwise frequency in Hz; cumulative pulse count |
+| Pressure | Averaged 12-bit ADC code | Pressure in Pa with host calibration; otherwise sensor-output voltage in V |
 | DS18B20 | Up to 20 signed Q12.4 scratchpad values | Temperature registers in °C |
 
 See [`ANALOG-INPUT.md`](ANALOG-INPUT.md) before assembling a board. It defines
 the required values for `AR1`, `AR2`, `AR3`, and `AC1`, including the two
 alternative flow-sensor output circuits.
 
-The pressure transfer function and flow K-factor depend on the exact sensor.
-The hub currently exposes pressure input voltage and flow frequency without
-assuming undocumented sensor calibration constants.
+Pressure and flow transfer functions depend on the exact sensor. Without
+host-only calibration, the hub exposes pressure input voltage or flow frequency.
+The local inventory selects flow mode for the connected ZJ-B10, publishing
+`sense.flow` in L/min and `sense.pulses` as a raw cumulative pulse count.
+It provisionally retains the earlier YF-B10 formula `F = 6Q - 8`; calibration
+against the ZJ-B10 is deferred. No pulses means zero flow. The external `AR1`
+pull-up has been verified with an oscilloscope to produce clean 3.3 V pulses.
+See the
+[firmware configuration](fw/README.md#sensor-mode) for the calibration fields.
 
 ## Firmware status
 
