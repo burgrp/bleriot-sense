@@ -362,9 +362,11 @@ It configures each selected sensor for 12-bit resolution without writing EEPROM,
 broadcasts one conversion, and polls the radio during the 800 ms conversion.
 Addressed scratchpads are then read one per main-loop pass, with another radio
 poll between sensors. It transports native signed Q12.4 words; the hub converts
-them to degrees Celsius. A missing device, bad CRC, or out-of-range value nulls
-only that sensor. A stuck-low bus or parasite-power fault nulls the whole bus
-until a later cycle succeeds.
+them to degrees Celsius. The node [retries transient errors](fw/README.md#ds18b20)
+up to twice, with a 10 ms wait before each retry. A persistent scratchpad error
+or an out-of-range value sets only that sensor's register to null. If the bus
+stays low, no device responds, or the node detects parasite power, all
+temperature registers are null until a later cycle succeeds.
 
 ## Input protection
 

@@ -129,6 +129,8 @@ if the node is already running pressure mode. The previous pressure calibration
 is retained as a comment in the local inventory, including its measured
 zero-pressure voltage of 0.473 V.
 
+### DS18B20
+
 DS18B20 mode supports up to 20 externally powered devices. Connect all sensors
 in parallel: J2 pin 1 to GND, pin 2 to DQ, and pin 3 to VDD. DQ is pulled up to
 3.3 V; do not connect a 5 V DQ pull-up. Parasite power is not supported.
@@ -186,10 +188,21 @@ The node validates ROM and scratchpad CRCs and transmits signed Q12.4 values.
 It broadcasts one conversion, waits 800 ms while polling the radio, then reads
 one addressed sensor per main-loop pass. One 12-bit addressed read takes about
 11.7 ms; `bleNode.Poll()` runs between reads, so 20 sensors do not create one
-continuous roughly 234 ms radio blackout. With all 20 sensors, the 800 ms
-conversion plus addressed reads stretches a nominal 1 s cycle to about 1.04 s.
-A failed sensor becomes null without invalidating successful readings from the
-other sensors.
+continuous roughly 234 ms radio blackout. With 20 sensors and no retries, the
+800 ms conversion and addressed reads take about 1.04 s for a nominal 1 s cycle.
+
+If a scratchpad is invalid or its CRC check fails, the node retries the operation
+on that sensor. It also retries the current operation if the bus stays low or
+no sensor sends a presence pulse. The node makes up to two retries. It waits
+10 ms before each retry and polls the radio during the wait. A read
+retry uses the same conversion. During retries, GET returns the last valid
+sample, or null if the register has no valid sample.
+
+After three failed attempts, a scratchpad error sets only that sensor's
+register to null. A missing presence pulse or a bus that stays low sets all
+temperature registers to null. The node tries again in the next sampling cycle.
+Address and temperature range errors still set only the affected register to
+null. A failed bus power check or broadcast conversion affects all registers.
 
 The protocol implementation comes from `github.com/burgrp/tinygo-drivers/onewire`.
 This board supplies only the PA0 open-drain, TIM3 1 MHz counter, and interrupt
@@ -204,8 +217,6 @@ below 64 or at or above 4031. An open NTC is pulled high; an open pressure input
 is pulled low. The pressure sensor's documented 0.5–5.25 V range remains inside
 these thresholds. Hub-side NTC checks remain as a defensive fallback.
 
-DS18B20 scratchpad/address failures null only the affected register. No-presence,
-stuck-low, parasite-power, or broadcast-conversion failures null the whole bus.
 Flow is the hardware exception: no pulses is electrically identical to an
 unplugged sensor, so firmware preserves a valid `0 Hz` reading. True flow-sensor
 presence detection requires an additional hardware signal or heartbeat.

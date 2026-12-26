@@ -44,34 +44,19 @@ var (
 	temperatureBus  = ds18b20.NewNetwork(&oneWireBus)
 )
 
-type ds18b20Phase uint8
-
-const (
-	ds18b20Configure ds18b20Phase = iota
-	ds18b20StartConversion
-	ds18b20WaitConversion
-	ds18b20ReadSensors
-)
-
 type Device struct {
-	mode                     spec.Mode
-	sample                   int32
-	pulseSnapshot            int32
-	previousPulses           uint32
-	ds18b20Samples           [spec.MaxDS18B20Sensors]int32
-	ds18b20IDs               [spec.MaxDS18B20Sensors]ds18b20.ROM
-	ds18b20NextAction        int64
-	ds18b20ConversionStarted int64
-	ds18b20Ready             uint32
-	ds18b20Configured        uint32
-	ds18b20Searcher          onewire.Searcher
-	ds18b20DiscoveredFirst   ds18b20.ROM
-	ds18b20DiscoveredCount   uint8
-	ds18b20Count             uint8
-	ds18b20Index             uint8
-	ds18b20Phase             ds18b20Phase
-	ds18b20Ambiguous         bool
-	ready                    bool
+	mode                   spec.Mode
+	sample                 int32
+	pulseSnapshot          int32
+	previousPulses         uint32
+	temperatures           ds18b20Sampler
+	ds18b20IDs             [spec.MaxDS18B20Sensors]ds18b20.ROM
+	ds18b20Searcher        onewire.Searcher
+	ds18b20DiscoveredFirst ds18b20.ROM
+	ds18b20DiscoveredCount uint8
+	ds18b20Count           uint8
+	ds18b20Ambiguous       bool
+	ready                  bool
 }
 
 // Run starts the Sense firmware with baked provisioning and configuration.
@@ -125,10 +110,7 @@ func (device *Device) Read(tag uint16) (value int32, null bool) {
 			if tag != spec.DS18B20RegisterTag(index) {
 				continue
 			}
-			if device.ds18b20Ready&(uint32(1)<<index) == 0 {
-				return 0, true
-			}
-			return device.ds18b20Samples[index], false
+			return device.temperatures.read(index)
 		}
 		return 0, true
 	}
@@ -171,107 +153,67 @@ func (device *Device) acquire(config spec.Config) {
 }
 
 func (device *Device) serviceDS18B20(now, sampleIntervalNanoseconds int64) {
-	if now < device.ds18b20NextAction {
+	s := &device.temperatures
+	if now < s.nextAction {
 		return
 	}
 
-	switch device.ds18b20Phase {
+	var status ds18b20.Status
+	var sample int16
+	switch s.phase {
 	case ds18b20Configure:
 		if device.ds18b20Count == 1 && device.ds18b20IDs[0] == (ds18b20.ROM{}) {
 			device.serviceDS18B20Discovery(sampleIntervalNanoseconds)
 			return
 		}
-		if device.ds18b20Index >= device.ds18b20Count {
-			device.ds18b20Index = 0
-			device.ds18b20Phase = ds18b20StartConversion
+		if s.index >= device.ds18b20Count {
+			s.index = 0
+			s.phase = ds18b20StartConversion
 			return
 		}
 
-		index := device.ds18b20Index
-		device.ds18b20Index++
-		mask := uint32(1) << index
-		if device.ds18b20Configured&mask != 0 {
+		mask := uint32(1) << s.index
+		if s.configured&mask != 0 {
+			s.index++
 			return
 		}
-		if device.ds18b20IDs[index] == (ds18b20.ROM{}) {
-			device.ds18b20Ready &^= mask
+		if device.ds18b20IDs[s.index] == (ds18b20.ROM{}) {
+			s.ready &^= mask
+			s.index++
 			return
 		}
-		status := temperatureBus.Configure12Bit(device.ds18b20IDs[index])
-		if status == ds18b20.StatusOK {
-			device.ds18b20Configured |= mask
-		} else if status == ds18b20.StatusNoPresence || status == ds18b20.StatusBusStuckLow {
-			device.ds18b20Ready = 0
-			device.ds18b20Configured = 0
-			device.finishDS18B20Cycle(sampleIntervalNanoseconds)
-		} else {
-			device.ds18b20Ready &^= mask
-		}
-		return
+		status = temperatureBus.Configure12Bit(device.ds18b20IDs[s.index])
 
 	case ds18b20StartConversion:
-		if device.ds18b20Configured == 0 {
-			device.finishDS18B20Cycle(sampleIntervalNanoseconds)
+		if s.configured == 0 {
+			s.finish(now, sampleIntervalNanoseconds)
 			return
 		}
-		if temperatureBus.RequireExternalPowerAll() != ds18b20.StatusOK ||
-			temperatureBus.StartConversionAll() != ds18b20.StatusOK {
-			device.ds18b20Ready = 0
-			device.ds18b20Configured = 0
-			device.finishDS18B20Cycle(sampleIntervalNanoseconds)
-			return
+		status = temperatureBus.RequireExternalPowerAll()
+		if status == ds18b20.StatusOK {
+			status = temperatureBus.StartConversionAll()
 		}
-		device.ds18b20ConversionStarted = monotonicNanoseconds()
-		device.ds18b20NextAction = device.ds18b20ConversionStarted + int64(ds18b20.ConversionWait12Bit)
-		device.ds18b20Phase = ds18b20WaitConversion
-		return
 
 	case ds18b20WaitConversion:
-		device.ds18b20Index = 0
-		device.ds18b20Phase = ds18b20ReadSensors
+		s.index = 0
+		s.phase = ds18b20ReadSensors
 		return
 
 	case ds18b20ReadSensors:
-		if device.ds18b20Index >= device.ds18b20Count {
-			device.finishDS18B20Cycle(sampleIntervalNanoseconds)
+		if s.index >= device.ds18b20Count {
+			s.finish(now, sampleIntervalNanoseconds)
 			return
 		}
 
-		index := device.ds18b20Index
-		device.ds18b20Index++
-		mask := uint32(1) << index
-		if device.ds18b20Configured&mask == 0 {
-			device.ds18b20Ready &^= mask
+		mask := uint32(1) << s.index
+		if s.configured&mask == 0 {
+			s.ready &^= mask
+			s.index++
 			return
 		}
-		sample, status := temperatureBus.ReadTemperatureRaw(device.ds18b20IDs[index])
-		if status == ds18b20.StatusOK {
-			device.ds18b20Samples[index] = int32(sample)
-			device.ds18b20Ready |= mask
-		} else if status == ds18b20.StatusNoPresence || status == ds18b20.StatusBusStuckLow {
-			device.ds18b20Ready = 0
-			device.ds18b20Configured = 0
-			device.finishDS18B20Cycle(sampleIntervalNanoseconds)
-		} else {
-			device.ds18b20Ready &^= mask
-			device.ds18b20Configured &^= mask
-		}
+		sample, status = temperatureBus.ReadTemperatureRaw(device.ds18b20IDs[s.index])
 	}
-}
-
-func (device *Device) finishDS18B20Cycle(sampleIntervalNanoseconds int64) {
-	current := monotonicNanoseconds()
-	if device.ds18b20ConversionStarted == 0 {
-		device.ds18b20NextAction = current + sampleIntervalNanoseconds
-	} else {
-		device.ds18b20NextAction = device.ds18b20ConversionStarted + sampleIntervalNanoseconds
-	}
-	if device.ds18b20NextAction < current {
-		device.ds18b20NextAction = current
-	}
-	device.ds18b20ConversionStarted = 0
-	device.ds18b20Index = 0
-	device.ds18b20Phase = ds18b20Configure
+	s.complete(status, sample, monotonicNanoseconds(), sampleIntervalNanoseconds)
 }
 
 func (device *Device) initDS18B20(config spec.Config) {
@@ -300,7 +242,7 @@ func (device *Device) initDS18B20(config spec.Config) {
 
 func (device *Device) serviceDS18B20Discovery(sampleIntervalNanoseconds int64) {
 	if device.ds18b20Ambiguous {
-		device.finishDS18B20Cycle(sampleIntervalNanoseconds)
+		device.temperatures.finish(monotonicNanoseconds(), sampleIntervalNanoseconds)
 		return
 	}
 
@@ -339,8 +281,8 @@ func (device *Device) serviceDS18B20Discovery(sampleIntervalNanoseconds int64) {
 	device.ds18b20Searcher.Reset()
 	device.ds18b20DiscoveredCount = 0
 	device.ds18b20DiscoveredFirst = ds18b20.ROM{}
-	device.ds18b20Ready = 0
-	device.finishDS18B20Cycle(sampleIntervalNanoseconds)
+	device.temperatures.ready = 0
+	device.temperatures.finish(monotonicNanoseconds(), sampleIntervalNanoseconds)
 }
 
 func discoverDS18B20s() (first ds18b20.ROM, count uint8, complete bool) {
