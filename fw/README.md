@@ -150,6 +150,7 @@ ID in register order:
 var senseConfig = spec.Config{
 	Mode:                       spec.ModeDS18B20,
 	SampleIntervalMilliseconds: 1000,
+	DS18B20FailureThreshold:    10,
 	DS18B20Sensors: []spec.DS18B20Sensor{
 		{ID: [8]byte{40, 255, 100, 30, 147, 22, 4, 128}},
 		{ID: [8]byte{40, 2, 2, 3, 4, 5, 6, 199}},
@@ -188,21 +189,28 @@ The node validates ROM and scratchpad CRCs and transmits signed Q12.4 values.
 It broadcasts one conversion, waits 800 ms while polling the radio, then reads
 one addressed sensor per main-loop pass. One 12-bit addressed read takes about
 11.7 ms; `bleNode.Poll()` runs between reads, so 20 sensors do not create one
-continuous roughly 234 ms radio blackout. With 20 sensors and no retries, the
+continuous roughly 234 ms radio blackout. With 20 sensors, the
 800 ms conversion and addressed reads take about 1.04 s for a nominal 1 s cycle.
 
-If a scratchpad is invalid or its CRC check fails, the node retries the operation
-on that sensor. It also retries the current operation if the bus stays low or
-no sensor sends a presence pulse. The node makes up to two retries. It waits
-10 ms before each retry and polls the radio during the wait. A read
-retry uses the same conversion. During retries, GET returns the last valid
-sample, or null if the register has no valid sample.
+The node tries to read each sensor once per cycle. If a read fails, the node
+continues with the next sensor. It tries the failed sensor again after a new
+conversion in the next cycle. To avoid periodic interference, the node adds a
+random delay of less than 10 ms before the next cycle.
 
-After three failed attempts, a scratchpad error sets only that sensor's
-register to null. A missing presence pulse or a bus that stays low sets all
-temperature registers to null. The node tries again in the next sampling cycle.
-Address and temperature range errors still set only the affected register to
-null. A failed bus power check or broadcast conversion affects all registers.
+`DS18B20FailureThreshold` sets the number of consecutive missed samples that
+causes a register to report null. Omit the field or set it to `0` to use the
+default of **10**. Set it to `1` to report null on the first miss. The maximum
+is `255`. This setting applies only to DS18B20 mode.
+
+Each sensor has a separate counter. Before the first valid sample, GET returns
+null. With the default setting, GET returns the last valid value for misses
+1 through 9 and null from miss 10. A valid sample immediately updates the
+value and resets the counter. GET does not change the counter or indicate
+whether the value is new.
+
+A failed configuration and the skipped read count as one miss. If a bus
+fault stops a scan, only sensors without a result for that cycle get a miss.
+The node does not count a failed read twice.
 
 The protocol implementation comes from `github.com/burgrp/tinygo-drivers/onewire`.
 This board supplies only the PA0 open-drain, TIM3 1 MHz counter, and interrupt

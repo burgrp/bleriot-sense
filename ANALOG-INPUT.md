@@ -347,8 +347,8 @@ the MCU from meeting the DS18B20 low-level requirement.
 
 Firmware supports up to 20 externally powered DS18B20s connected in parallel.
 Parasite-powered operation is not supported because the board has no switched
-strong pull-up. Firmware checks the bus power mode and leaves temperature
-registers null when a parasite-powered device is detected.
+strong pull-up. If the bus power check detects a parasite-powered device,
+the node skips the conversion and counts one missed sample for each sensor.
 
 For a long or highly capacitive cable, 2.2–3.3 kΩ may be required for `AR1`.
 Qualify the actual sensor count, cable topology, and any alternative pull-up with
@@ -362,11 +362,11 @@ It configures each selected sensor for 12-bit resolution without writing EEPROM,
 broadcasts one conversion, and polls the radio during the 800 ms conversion.
 Addressed scratchpads are then read one per main-loop pass, with another radio
 poll between sensors. It transports native signed Q12.4 words; the hub converts
-them to degrees Celsius. The node [retries transient errors](fw/README.md#ds18b20)
-up to twice, with a 10 ms wait before each retry. A persistent scratchpad error
-or an out-of-range value sets only that sensor's register to null. If the bus
-stays low, no device responds, or the node detects parasite power, all
-temperature registers are null until a later cycle succeeds.
+them to degrees Celsius. The node tries a failed sensor again in the next
+cycle. Each register reports null until its first valid sample. It then keeps
+the last valid value until the sensor misses 10 consecutive samples by default.
+If a bus fault stops a scan, the node counts one miss for each sensor that did
+not supply a valid sample. See the [failure threshold setting](fw/README.md#ds18b20).
 
 ## Input protection
 

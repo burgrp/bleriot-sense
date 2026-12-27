@@ -4,82 +4,120 @@ import (
 	"testing"
 	"time"
 
+	"github.com/burgrp/bleriot-sense/fw/v2/spec"
 	"github.com/burgrp/tinygo-drivers/onewire/ds18b20"
 )
 
-func TestDS18B20ReadRetriesPerSensor(t *testing.T) {
-	s := ds18b20Sampler{phase: ds18b20ReadSensors, configured: 0b11, ready: 0b11}
-	s.samples[0], s.samples[1] = 160, 320
-	now := int64(time.Second)
+func TestDS18B20FailureThreshold(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		configured uint8
+		wantNullAt int
+	}{
+		{"default", 0, 10},
+		{"first miss", 1, 1},
+		{"maximum", 255, 255},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s := newDS18B20Sampler(spec.Config{Mode: spec.ModeDS18B20, DS18B20FailureThreshold: test.configured})
+			cycle := func(status ds18b20.Status, sample int16) {
+				t.Helper()
+				s.phase = ds18b20ReadSensors
+				s.configured = 1
+				s.complete(status, sample, s.nextAction, int64(time.Second))
+				if s.index != 1 {
+					t.Fatalf("read with status %v did not advance to the next sensor", status)
+				}
+				s.finish(s.nextAction, int64(time.Second))
+			}
 
-	for index, lastStatus := range []ds18b20.Status{ds18b20.StatusOK, ds18b20.StatusScratchpadCRC} {
-		previous := s.samples[index]
-		for _, status := range []ds18b20.Status{ds18b20.StatusScratchpadCRC, ds18b20.StatusInvalidScratchpad} {
-			s.complete(status, 0, now, int64(time.Second))
-			if s.phase != ds18b20ReadSensors || int(s.index) != index || s.configured != 0b11 {
-				t.Fatalf("sensor %d: %v did not keep the same scratchpad read pending", index, status)
+			cycle(ds18b20.StatusInvalidScratchpad, 0)
+			if _, null := s.read(0); !null {
+				t.Fatal("a sensor without a valid sample must report null")
 			}
-			if delay := time.Duration(s.nextAction - now); delay != 10*time.Millisecond {
-				t.Fatalf("retry delay = %v, want 10 ms", delay)
+			cycle(ds18b20.StatusOK, -32)
+			for misses := 1; misses <= test.wantNullAt+1; misses++ {
+				cycle(ds18b20.StatusScratchpadCRC, 0)
+				value, null := s.read(0)
+				if null != (misses >= test.wantNullAt) || (!null && value != -32) {
+					t.Fatalf("after %d misses: got (%d, %v), want -32 until miss %d", misses, value, null, test.wantNullAt)
+				}
 			}
-			if value, null := s.read(index); null || value != previous {
-				t.Fatalf("sensor %d during retry = (%d, %v), want (%d, false)", index, value, null, previous)
+			cycle(ds18b20.StatusOK, 320)
+			if value, null := s.read(0); null || value != 320 {
+				t.Fatalf("after recovery: got (%d, %v), want (320, false)", value, null)
 			}
-			now = s.nextAction + int64(12*time.Millisecond)
-		}
-		s.complete(lastStatus, -32, now, int64(time.Second))
-	}
-
-	if value, null := s.read(0); null || value != -32 {
-		t.Fatalf("recovered sensor = (%d, %v), want (-32, false)", value, null)
-	}
-	if _, null := s.read(1); !null || s.configured != 0b01 || s.index != 2 {
-		t.Fatal("three failed reads must invalidate only the failed sensor and advance")
+		})
 	}
 }
 
-func TestDS18B20BusFaultExhaustion(t *testing.T) {
-	s := ds18b20Sampler{
-		phase: ds18b20ReadSensors, index: 1, configured: 0b11, ready: 0b11,
-		conversionStarted: int64(time.Second),
-	}
-	now := int64(1850 * time.Millisecond)
-	for _, status := range []ds18b20.Status{ds18b20.StatusNoPresence, ds18b20.StatusBusStuckLow} {
-		s.complete(status, 0, now, int64(time.Second))
-		if s.ready != 0b11 || s.configured != 0b11 || s.index != 1 || s.phase != ds18b20ReadSensors {
-			t.Fatalf("%v invalidated the bus before the last attempt", status)
+func TestDS18B20BusFaultCountsOnlyMissedSensors(t *testing.T) {
+	s := newDS18B20Sampler(spec.Config{
+		Mode:                    spec.ModeDS18B20,
+		DS18B20Sensors:          make([]spec.DS18B20Sensor, 4),
+		DS18B20FailureThreshold: 2,
+	})
+	s.phase, s.configured, s.ready = ds18b20ReadSensors, 0b1111, 0b1111
+	s.samples[0], s.samples[1], s.samples[2], s.samples[3] = 16, 32, 48, 64
+	const interval = int64(time.Second)
+
+	s.complete(ds18b20.StatusScratchpadCRC, 0, 0, interval)
+	s.complete(ds18b20.StatusOK, -8, 0, interval)
+	s.complete(ds18b20.StatusNoPresence, 0, 0, interval)
+	for index, want := range []int32{16, -8, 48, 64} {
+		if value, null := s.read(index); null || value != want {
+			t.Fatalf("after bus fault: sensor %d = (%d, %v), want (%d, false)", index, value, null, want)
 		}
-		now = s.nextAction
-	}
-	s.complete(ds18b20.StatusNoPresence, 0, now, int64(time.Second))
-	if s.ready != 0 || s.configured != 0 || s.phase != ds18b20Configure || s.index != 0 {
-		t.Fatal("persistent bus fault must invalidate all sensors and restart configuration")
-	}
-	if s.nextAction != int64(2*time.Second) {
-		t.Fatalf("next cycle starts at %v, want 2s", time.Duration(s.nextAction))
 	}
 
-	now = s.nextAction
-	s.complete(ds18b20.StatusBusStuckLow, 0, now, int64(time.Second))
-	if s.nextAction != now+int64(10*time.Millisecond) || s.index != 0 {
-		t.Fatal("configuration must get a new retry budget in the next cycle")
+	// Configuration alone does not produce a new sample, even for the first sensor.
+	s.complete(ds18b20.StatusOK, 0, s.nextAction, interval)
+	s.complete(ds18b20.StatusBusStuckLow, 0, s.nextAction, interval)
+	for index := range 4 {
+		if value, null := s.read(index); null != (index != 1) || (!null && value != -8) {
+			t.Fatalf("after second fault: sensor %d = (%d, %v), only sensor 1 should still report -8", index, value, null)
+		}
 	}
-	s.complete(ds18b20.StatusOK, 0, s.nextAction, int64(time.Second))
-	if _, null := s.read(0); !null || s.configured != 1 || s.index != 1 {
-		t.Fatal("successful configuration must not publish a stale sample")
+
+	s.phase = ds18b20StartConversion
+	s.complete(ds18b20.StatusParasitePower, 0, s.nextAction, interval)
+	if _, null := s.read(1); !null {
+		t.Fatal("a failed broadcast power check must count as a missed sample")
 	}
 }
 
-func TestDS18B20ConversionRetry(t *testing.T) {
-	s := ds18b20Sampler{phase: ds18b20StartConversion, configured: 1, ready: 1}
-	now := int64(time.Second)
-	s.complete(ds18b20.StatusNoPresence, 0, now, int64(time.Second))
-	if s.phase != ds18b20StartConversion || s.ready != 1 || s.nextAction != now+int64(10*time.Millisecond) {
-		t.Fatal("missing presence must defer the conversion without clearing the last reading")
+func TestDS18B20FailedConfigurationCountsOnce(t *testing.T) {
+	s := newDS18B20Sampler(spec.Config{
+		Mode:                    spec.ModeDS18B20,
+		DS18B20Sensors:          make([]spec.DS18B20Sensor, 2),
+		DS18B20FailureThreshold: 2,
+	})
+	s.ready, s.samples[0] = 1, 160
+	const interval = int64(time.Second)
+	s.complete(ds18b20.StatusInvalidScratchpad, 0, 0, interval)
+	s.complete(ds18b20.StatusOK, 0, 0, interval)
+	s.phase, s.index = ds18b20StartConversion, 0
+	s.complete(ds18b20.StatusOK, 0, interval, interval)
+	if s.nextAction != interval+int64(ds18b20.ConversionWait12Bit) {
+		t.Fatal("jitter must not change the conversion wait")
 	}
-	now = s.nextAction
-	s.complete(ds18b20.StatusOK, 0, now, int64(time.Second))
-	if s.phase != ds18b20WaitConversion || s.nextAction != now+int64(ds18b20.ConversionWait12Bit) {
-		t.Fatal("the conversion wait must start after the successful retry")
+	s.phase = ds18b20ReadSensors
+	s.complete(ds18b20.StatusNotConfigured, 0, s.nextAction, interval)
+	s.complete(ds18b20.StatusOK, 240, s.nextAction, interval)
+	s.finish(s.nextAction, interval)
+	if value, null := s.read(0); null || value != 160 {
+		t.Fatal("a failed configuration and the skipped read must count as a single miss")
+	}
+	if value, null := s.read(1); null || value != 240 {
+		t.Fatal("the healthy sensor must still get a fresh sample")
+	}
+	if delay := time.Duration(s.nextAction - 2*interval); delay < 0 || delay >= 10*time.Millisecond {
+		t.Fatalf("unexpected delay before next scan: %v", delay)
+	}
+	s.complete(ds18b20.StatusConfiguration, 0, s.nextAction, interval)
+	s.complete(ds18b20.StatusConfiguration, 0, s.nextAction, interval)
+	s.finish(s.nextAction, interval)
+	if _, null := s.read(0); !null {
+		t.Fatal("a cycle without any configured sensors must count as a miss")
 	}
 }

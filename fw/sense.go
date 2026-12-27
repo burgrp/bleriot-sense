@@ -54,7 +54,6 @@ type Device struct {
 	ds18b20Searcher        onewire.Searcher
 	ds18b20DiscoveredFirst ds18b20.ROM
 	ds18b20DiscoveredCount uint8
-	ds18b20Count           uint8
 	ds18b20Ambiguous       bool
 	ready                  bool
 }
@@ -106,7 +105,7 @@ func Run(provisioning node.Provisioning, config spec.Config) {
 
 func (device *Device) Read(tag uint16) (value int32, null bool) {
 	if device.mode == spec.ModeDS18B20 {
-		for index := 0; index < int(device.ds18b20Count); index++ {
+		for index := range int(device.temperatures.count) {
 			if tag != spec.DS18B20RegisterTag(index) {
 				continue
 			}
@@ -162,23 +161,18 @@ func (device *Device) serviceDS18B20(now, sampleIntervalNanoseconds int64) {
 	var sample int16
 	switch s.phase {
 	case ds18b20Configure:
-		if device.ds18b20Count == 1 && device.ds18b20IDs[0] == (ds18b20.ROM{}) {
+		if s.count == 1 && device.ds18b20IDs[0] == (ds18b20.ROM{}) {
 			device.serviceDS18B20Discovery(sampleIntervalNanoseconds)
 			return
 		}
-		if s.index >= device.ds18b20Count {
+		if s.index >= s.count {
 			s.index = 0
 			s.phase = ds18b20StartConversion
 			return
 		}
 
 		mask := uint32(1) << s.index
-		if s.configured&mask != 0 {
-			s.index++
-			return
-		}
-		if device.ds18b20IDs[s.index] == (ds18b20.ROM{}) {
-			s.ready &^= mask
+		if s.configured&mask != 0 || device.ds18b20IDs[s.index] == (ds18b20.ROM{}) {
 			s.index++
 			return
 		}
@@ -200,31 +194,24 @@ func (device *Device) serviceDS18B20(now, sampleIntervalNanoseconds int64) {
 		return
 
 	case ds18b20ReadSensors:
-		if s.index >= device.ds18b20Count {
+		if s.index >= s.count {
 			s.finish(now, sampleIntervalNanoseconds)
 			return
 		}
 
 		mask := uint32(1) << s.index
 		if s.configured&mask == 0 {
-			s.ready &^= mask
-			s.index++
-			return
+			status = ds18b20.StatusNotConfigured
+		} else {
+			sample, status = temperatureBus.ReadTemperatureRaw(device.ds18b20IDs[s.index])
 		}
-		sample, status = temperatureBus.ReadTemperatureRaw(device.ds18b20IDs[s.index])
 	}
 	s.complete(status, sample, monotonicNanoseconds(), sampleIntervalNanoseconds)
 }
 
 func (device *Device) initDS18B20(config spec.Config) {
-	count := len(config.DS18B20Sensors)
-	if count == 0 {
-		count = 1
-	}
-	if count > spec.MaxDS18B20Sensors {
-		count = spec.MaxDS18B20Sensors
-	}
-	device.ds18b20Count = uint8(count)
+	device.temperatures = newDS18B20Sampler(config)
+	count := int(device.temperatures.count)
 	for index := 0; index < len(config.DS18B20Sensors) && index < count; index++ {
 		device.ds18b20IDs[index] = ds18b20.ROM(config.DS18B20Sensors[index].ID)
 	}
@@ -281,7 +268,6 @@ func (device *Device) serviceDS18B20Discovery(sampleIntervalNanoseconds int64) {
 	device.ds18b20Searcher.Reset()
 	device.ds18b20DiscoveredCount = 0
 	device.ds18b20DiscoveredFirst = ds18b20.ROM{}
-	device.temperatures.ready = 0
 	device.temperatures.finish(monotonicNanoseconds(), sampleIntervalNanoseconds)
 }
 

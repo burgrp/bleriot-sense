@@ -203,6 +203,9 @@ func (config Config) Validate() error {
 		if len(config.DS18B20Sensors) != 0 {
 			return fmt.Errorf("DS18B20 sensors require DS18B20 mode")
 		}
+		if config.DS18B20FailureThreshold != 0 {
+			return fmt.Errorf("DS18B20 failure threshold requires DS18B20 mode")
+		}
 		return nil
 	}
 	if len(config.DS18B20Sensors) > MaxDS18B20Sensors {

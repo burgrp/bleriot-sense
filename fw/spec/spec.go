@@ -14,6 +14,9 @@ type Config struct {
 	SampleIntervalMilliseconds uint32
 	ADCSamples                 uint8
 	DS18B20Sensors             []DS18B20Sensor
+	// DS18B20FailureThreshold is the number of consecutive missed samples
+	// before a sensor reports null. Zero selects the default of 10.
+	DS18B20FailureThreshold uint8
 }
 
 // DS18B20Sensor maps one temperature register to a physical sensor ID. ID may

@@ -359,6 +359,7 @@ func TestDS18B20ConfigValidation(t *testing.T) {
 		{name: "wrong family", config: Config{Mode: ModeDS18B20, DS18B20Sensors: []DS18B20Sensor{{ID: wrongFamily}}}},
 		{name: "duplicate", config: Config{Mode: ModeDS18B20, DS18B20Sensors: []DS18B20Sensor{{ID: valid}, {ID: valid}}}},
 		{name: "wrong mode", config: Config{Mode: ModeNTC, DS18B20Sensors: []DS18B20Sensor{{ID: valid}}}},
+		{name: "failure threshold in wrong mode", config: Config{Mode: ModeFlow, DS18B20FailureThreshold: 3}},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
